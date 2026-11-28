@@ -713,19 +713,13 @@ class _Kind:
 #
 # What a plugin needs from the OS (Accessibility, Screen Recording, …) is part
 # of its manifest. The vocabulary is fixed and lives in `permissions.json`
-# beside this file — the one registry the SDK and the Companion app both read:
-# each entry names the permission, says how to check and request it per
-# platform, and where its Settings pane is. Plugins declare entries; the
-# Companion is the identity that holds the grants (every plugin runs down its
-# process chain, so macOS attributes checks and prompts to KT Companion).
+# beside this file: each entry names a known permission id and its default
+# display metadata. Plugins only declare entries; the native Companion app owns
+# all OS-specific probing, prompting, Settings links, and relaunch handling
+# (every plugin runs down its process chain, so the OS attributes grants to KT
+# Companion).
 
 PERMISSIONS_FILE = Path(__file__).resolve().parent / "permissions.json"
-# Stdout line the Companion app reads as "a plugin asked for a permission";
-# the JSON body follows a space. Keep in sync with the Companion's supervisor.
-PERMISSION_MARKER = "@kt-companion permission-request"
-PERMISSION_REQUEST_INTERVAL = (
-    120.0  # seconds between prompts for one permission
-)
 
 
 def _load_permission_registry() -> dict[str, dict]:
@@ -759,120 +753,6 @@ def permission(
     return {"id": permission_id, "reason": reason, "required": required}
 
 
-class _MacPermissionBroker:
-    """The registry's macOS `status` / `request` methods, through the system
-    frameworks via ctypes (stdlib only). Status is "granted", "missing" or
-    "unknown" — the APIs can't tell a refusal from a question never asked."""
-
-    def __init__(self) -> None:
-        import ctypes
-
-        self.ctypes = ctypes
-        frameworks = "/System/Library/Frameworks/"
-        self.cf = ctypes.CDLL(
-            frameworks + "CoreFoundation.framework/CoreFoundation"
-        )
-        self.ax = ctypes.CDLL(
-            frameworks + "ApplicationServices.framework/ApplicationServices"
-        )
-        self.cg = ctypes.CDLL(
-            frameworks + "CoreGraphics.framework/CoreGraphics"
-        )
-        for function in (
-            self.ax.AXIsProcessTrusted,
-            self.cg.CGPreflightScreenCaptureAccess,
-            self.cg.CGRequestScreenCaptureAccess,
-        ):
-            function.restype = ctypes.c_bool
-            function.argtypes = []
-        self.ax.AXIsProcessTrustedWithOptions.restype = ctypes.c_bool
-        self.ax.AXIsProcessTrustedWithOptions.argtypes = [ctypes.c_void_p]
-        self.cf.CFDictionaryCreate.restype = ctypes.c_void_p
-        self.cf.CFDictionaryCreate.argtypes = [
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-            ctypes.c_long,
-            ctypes.c_void_p,
-            ctypes.c_void_p,
-        ]
-        self.cf.CFRelease.argtypes = [ctypes.c_void_p]
-
-    def status(self, method: str) -> str:
-        if method == "ax-trusted":
-            return "granted" if self.ax.AXIsProcessTrusted() else "missing"
-        if method == "screen-capture-preflight":
-            return (
-                "granted"
-                if self.cg.CGPreflightScreenCaptureAccess()
-                else "missing"
-            )
-        return "unknown"
-
-    def request(self, method: str) -> bool:
-        """Raises the system prompt; False when the method has none (the
-        caller then opens the Settings pane instead)."""
-        if method == "ax-prompt":
-            ctypes = self.ctypes
-            key = ctypes.c_void_p.in_dll(self.ax, "kAXTrustedCheckOptionPrompt")
-            true = ctypes.c_void_p.in_dll(self.cf, "kCFBooleanTrue")
-            keys = (ctypes.c_void_p * 1)(key.value)
-            values = (ctypes.c_void_p * 1)(true.value)
-            options = self.cf.CFDictionaryCreate(
-                None,
-                keys,
-                values,
-                1,
-                ctypes.addressof(
-                    ctypes.c_char.in_dll(
-                        self.cf, "kCFTypeDictionaryKeyCallBacks"
-                    )
-                ),
-                ctypes.addressof(
-                    ctypes.c_char.in_dll(
-                        self.cf, "kCFTypeDictionaryValueCallBacks"
-                    )
-                ),
-            )
-            try:
-                self.ax.AXIsProcessTrustedWithOptions(options)
-            finally:
-                self.cf.CFRelease(options)
-            return True
-        if method == "screen-capture-request":
-            self.cg.CGRequestScreenCaptureAccess()
-            return True
-        return False
-
-
-_mac_broker: _MacPermissionBroker | None = None
-
-
-def _broker() -> _MacPermissionBroker | None:
-    global _mac_broker
-    if sys.platform != "darwin":
-        return None
-    if _mac_broker is None:
-        try:
-            _mac_broker = _MacPermissionBroker()
-        except (OSError, AttributeError):
-            return None
-    return _mac_broker
-
-
-def permission_status(permission_id: str) -> str:
-    """ "granted" | "missing" | "unknown" for this process's identity — inside
-    the Companion's chain, that is KT Companion's grant."""
-    spec = (SYSTEM_PERMISSIONS.get(permission_id) or {}).get("macos") or {}
-    broker = _broker()
-    if broker is None or not spec.get("status"):
-        return "unknown"
-    try:
-        return broker.status(spec["status"])
-    except (OSError, AttributeError, ValueError):
-        return "unknown"
-
-
 # --- the plugin runtime -------------------------------------------------------
 
 
@@ -898,11 +778,10 @@ class Plugin:
         attestor: CallAttestor | None = None,
     ):
         self.info = {"name": name, "vendor": vendor, "version": version}
-        # System permissions this plugin needs (`permission(...)` entries from
-        # the registry). The manifest is the contract: a plugin may only
-        # request what it declared here.
+        # System permissions this plugin declares (`permission(...)` entries
+        # from the registry). The Companion app checks and requests them on
+        # the plugin's behalf.
         self.permissions = list(permissions or [])
-        self._permission_requested_at: dict[str, float] = {}
         # How the Companion's window presents the plugin: a one-line summary,
         # a longer description, an SF Symbol name, a "#RRGGBB" tint for the
         # icon, a category, and a homepage URL. All optional, display-only.
@@ -1178,54 +1057,6 @@ class Plugin:
         """
         self._resource_reader = reader
         return reader
-
-    # -- system permissions --
-
-    def permission_status(self, permission_id: str) -> str:
-        return permission_status(permission_id)
-
-    def request_permission(self, permission_id: str) -> bool:
-        """Asks the user for one DECLARED permission: announces it to the
-        Companion app (marker line) and raises the system prompt, which macOS
-        attributes to KT Companion. Throttled per permission so a retrying
-        agent can't stack prompts. Returns whether a request went out now."""
-        declared = {entry["id"]: entry for entry in self.permissions}
-        if permission_id not in declared:
-            raise ValueError(
-                f"{self.info['name']} did not declare {permission_id!r}"
-            )
-        now = time.monotonic()
-        last = self._permission_requested_at.get(permission_id)
-        if last is not None and now - last < PERMISSION_REQUEST_INTERVAL:
-            return False
-        self._permission_requested_at[permission_id] = now
-        print(
-            PERMISSION_MARKER
-            + " "
-            + json.dumps(
-                {
-                    "plugin": self.info["name"],
-                    "permission": permission_id,
-                    "reason": declared[permission_id].get("reason", ""),
-                }
-            ),
-            flush=True,
-        )
-        spec = (SYSTEM_PERMISSIONS.get(permission_id) or {}).get("macos") or {}
-        broker = _broker()
-        prompted = False
-        if broker is not None and spec.get("request"):
-            try:
-                prompted = broker.request(spec["request"])
-            except (OSError, AttributeError, ValueError):
-                prompted = False
-        if (
-            not prompted
-            and spec.get("settingsURL")
-            and sys.platform == "darwin"
-        ):
-            subprocess.run(["/usr/bin/open", spec["settingsURL"]], check=False)
-        return True
 
     # -- dependency provisioning (per-plugin venv) --
 

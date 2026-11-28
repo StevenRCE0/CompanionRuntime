@@ -52,9 +52,14 @@ from pathlib import Path
 HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE))
 
-from keeptalking_plugin import Plugin, default_socket_path  # noqa: E402
+from keeptalking_plugin import (  # noqa: E402
+    SYSTEM_PERMISSIONS,
+    Plugin,
+    default_socket_path,
+)
 
 COMPANION_VERSION = "0.1.0"
+PERMISSIONS_MARKER = "@kt-companion permissions"
 PLUGIN_HOST = HERE / "plugin_host.py"
 
 
@@ -215,6 +220,24 @@ async def stdin_commands(broker) -> None:
                 cmd.get("kindName"), cmd.get("pluginName"), cmd.get("nodeID")))
         elif cmd.get("cmd") == "chooseIdentity":
             broker.choose(cmd.get("token", ""), cmd.get("nodeID"))
+        elif cmd.get("cmd") == "permissions":
+            broker.set_missing_permissions(cmd.get("missing") or [])
+
+
+def registered_permissions(plugins: list[tuple[Plugin, Path]]) -> list[dict]:
+    users: dict = {}
+    for plugin, _ in plugins:
+        for entry in plugin.permissions:
+            users.setdefault(entry["id"], []).append({
+                "plugin": plugin.info["name"],
+                "reason": entry.get("reason", ""),
+                "required": bool(entry.get("required", True)),
+            })
+    return [
+        {**spec, "plugins": users[permission_id]}
+        for permission_id, spec in SYSTEM_PERMISSIONS.items()
+        if permission_id in users
+    ]
 
 
 def runtime_plugin() -> Plugin:
@@ -227,13 +250,24 @@ async def run(socket_path: str, plugins: list[tuple[Plugin, Path]]) -> None:
     from companion_server import Broker
 
     broker = Broker(has_ui=stdin_is_pipe())
-    await broker.start(socket_path)
+    broker.required_permissions = {
+        plugin.info["name"]: [e["id"] for e in plugin.permissions if e.get("required", True)]
+        for plugin, _ in plugins
+    }
+    perms = registered_permissions(plugins)
+    if not broker.has_ui or not perms:
+        broker.permissions_synced.set()
     stop = asyncio.Event()
     loop = asyncio.get_running_loop()
     for signum in (signal.SIGTERM, signal.SIGINT):
         loop.add_signal_handler(signum, stop.set)
 
+    # Start reading stdin commands and announce declared permissions before
+    # opening the socket so the Companion app can push missing permissions
+    # before the first call arrives.
     tasks = [asyncio.ensure_future(stdin_commands(broker))]
+    print(PERMISSIONS_MARKER + " " + json.dumps({"permissions": perms}), flush=True)
+    await broker.start(socket_path)
     for plugin, module_path in plugins:
         # A venv whose requirement set changed (an SDK or plugin update)
         # re-provisions on its own: the user installed this plugin already,

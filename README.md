@@ -95,6 +95,14 @@ The Swift app reads marked stdout lines and writes NDJSON to stdin:
   follows either way.
 - `{"cmd": "openAddAction", "kindName", "pluginName", "nodeID"}` — open Add
   Action in that identity (without `nodeID`: the only one online, else ask).
+- `@kt-companion permissions {"permissions": [{"id", "title", "summary", "symbol",
+  "plugins"}]}` — system permissions declared by installed plugins. The native
+  Companion app probes OS status and replies with
+  `{"cmd": "permissions", "missing": [<id>, …]}` on start and whenever status
+  changes.
+- `@kt-companion permission-request {"plugin", "permission"}` — emitted when a
+  plugin call is blocked on a missing required permission, so the Companion app
+  reveals its Permissions page and prompts the user.
 
 Calls can be made verifiable without a protocol change: KeepTalking's
 `KeepTalkingCallAttestor` may attach `authorization` evidence to a call, and a

@@ -30,6 +30,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 from keeptalking_plugin import (  # noqa: E402
     PROTOCOL_VERSION,
+    SYSTEM_PERMISSIONS,
     _decode,
     _encode,
     default_socket_path,
@@ -40,6 +41,7 @@ PLUGIN_SERVICE = "keeptalking.plugin.PluginHost"
 COMPANION_SERVICE = "keeptalking.plugin.Companion"
 
 REVEAL_MARKER = "@kt-companion reveal"
+PERMISSION_REQUEST_MARKER = "@kt-companion permission-request"
 IDENTITIES_MARKER = "@kt-companion identities"
 CHOOSE_MARKER = "@kt-companion choose-identity"
 CHOICE_CLOSED_MARKER = "@kt-companion choice-closed"
@@ -165,11 +167,18 @@ class Broker:
         self.attachments: set[Attachment] = set()
         self.nodes: dict[str, Node] = {}
         self.calls: dict[str, tuple[str, Connection]] = {}
+        self.required_permissions: dict[str, list[str]] = {}
+        self.missing_permissions: set[str] = set()
+        self.permissions_synced = asyncio.Event()
         self.choices: dict[str, asyncio.Future] = {}
         self._ids = itertools.count(1)
         self._announced: list[dict] | None = None
         self._server: grpc.aio.Server | None = None
         self._sweeper: asyncio.Task | None = None
+
+    def set_missing_permissions(self, missing: list[str] | set[str]) -> None:
+        self.missing_permissions = set(missing)
+        self.permissions_synced.set()
 
     # -- lifecycle --
 
@@ -446,6 +455,22 @@ class Broker:
 
     async def _relay(self, body: dict, request_key: str, reply_key: str, node_id: str | None) -> dict:
         name = body.get("plugin", "")
+        if request_key == "call":
+            required = self.required_permissions.get(name, [])
+            if required and not self.permissions_synced.is_set():
+                try:
+                    await asyncio.wait_for(self.permissions_synced.wait(), timeout=2.0)
+                except asyncio.TimeoutError:
+                    pass
+            missing = [p for p in required if p in self.missing_permissions]
+            if missing:
+                marker(PERMISSION_REQUEST_MARKER, {"plugin": name, "permission": missing[0]})
+                titles = ", ".join(SYSTEM_PERMISSIONS.get(p, {}).get("title", p) for p in missing)
+                return {"failure": {
+                    "code": "permission_missing",
+                    "message": f"KT Companion needs {titles} for {name}; it's asking the user now. "
+                               "Try again once they've allowed it.",
+                }}
         plugin = self.plugins.get(name)
         connection = plugin.connection if plugin else None
         if connection is None or connection.closed:
